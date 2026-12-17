@@ -1,5 +1,5 @@
 project:
-  name: MoS2_ABTEM_DatasetA_Coherent_1mode_V084_200pass_Timed
+  name: MoS2_ABTEM_DatasetA_Coherent_1mode_v0.8.5_200pass_Timed
   device: cuda
   seed: 0
 data:
@@ -132,7 +132,7 @@ selection:
   position_drift_weight: 0.0
   restore_best_at_end: false
 output:
-  reconstruction_dir: outputs/DatasetA_Coherent_1mode_V084_200pass_Timed
+  reconstruction_dir: outputs/DatasetA_Coherent_1mode_v0.8.5_200pass_Timed
   save_every: 10
   checkpoint_every: 10
   forward_summary_scans: 3

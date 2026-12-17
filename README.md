@@ -1,4 +1,4 @@
-# V8 · 2D mixed-state electron ptychography
+# V8 v0.8.5 · 2D mixed-state electron ptychography
 
 V8 reconstructs a specimen’s complex transmission function and the illuminating probe from overlapping 4D-STEM diffraction measurements. The single-slice forward model extracts object patches, applies fractional probe shifts and sums diffraction intensities over the probe modes.
 
@@ -9,6 +9,8 @@ The [command-line launcher](run_platform.py) supports three reconstruction metho
 | `adam` | V8 uses PyTorch automatic differentiation and accumulates gradients over a full scan before updating object amplitude, phase and probe modes. |
 | `epie` | [Pty-Chi ePIE runner](engines/ptychi/run_ptychi_epie_v8.py) |
 | `lsqml` | [Pty-Chi LSQML runner](engines/ptychi/run_ptychi_lsqml_v8.py) |
+
+[Installation](INSTALL_V8.md) · [Benchmark settings and timing](docs/benchmark.md) · [Object evaluation](evaluation/README.md)
 
 ## Quick start
 
@@ -25,7 +27,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
 .\.venv\Scripts\python.exe -m pip install numpy==2.2.6 scipy==1.15.3 h5py==3.14.0 matplotlib==3.10.5 PyYAML==6.0.2
 .\.venv\Scripts\python.exe -m pip check
-.\.venv\Scripts\python.exe -c "from reconstruction import run_synthetic_demo; run_synthetic_demo({'project': {'device': 'cpu'}})"
+.\.venv\Scripts\python.exe run_platform.py demo
 ```
 
 ### Linux x86-64
@@ -37,7 +39,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
 .venv/bin/python -m pip install numpy==2.2.6 scipy==1.15.3 h5py==3.14.0 matplotlib==3.10.5 PyYAML==6.0.2
 .venv/bin/python -m pip check
-.venv/bin/python -c "from reconstruction import run_synthetic_demo; run_synthetic_demo({'project': {'device': 'cpu'}})"
+.venv/bin/python run_platform.py demo
 ```
 
 The demo should print five `True` values, covering the loss and gradients for amplitude, phase, probe and position. It does not perform a full reconstruction or write any output files.
@@ -48,10 +50,10 @@ The four prepared NPZ archives in [data](data) are tracked with Git LFS. Each YA
 
 | ID | Synthetic specimen | Illumination and perturbation | Reconstructed modes | Configuration |
 | --- | --- | --- | ---: | --- |
-| A | MoS₂ | Coherent, clean | 1 | [Dataset A](config_abtem_a_v084_200pass_timed.yaml) |
-| B | MoS₂ | Partially coherent, clean | 2 | [Dataset B](config_abtem_b_v084_200pass_timed.yaml) |
-| C | MoS₂ | Partially coherent, weak noise and background | 2 | [Dataset C](config_abtem_c_v084_200pass_timed.yaml) |
-| D | Graphene | Coherent, synthetic amplitude contrast | 1 | [Dataset D](config_abtem_graphene_complex_v084.yaml) |
+| A | MoS₂ | Coherent, clean | 1 | [Dataset A](config_abtem_a_v0.8.5_200pass_timed.yaml) |
+| B | MoS₂ | Partially coherent, clean | 2 | [Dataset B](config_abtem_b_v0.8.5_200pass_timed.yaml) |
+| C | MoS₂ | Partially coherent, weak noise and background | 2 | [Dataset C](config_abtem_c_v0.8.5_200pass_timed.yaml) |
+| D | Graphene | Coherent, synthetic amplitude contrast | 1 | [Dataset D](config_abtem_graphene_complex_v0.8.5.yaml) |
 
 ## Reconstruct Dataset B
 
@@ -80,31 +82,42 @@ For a shared environment, check that `python -c "from ptychi.api.task import Pty
 
 ### 3. Run one or more methods
 
-Use a fresh output location. Repeating a command with the same output directory can replace earlier results. Always specify the YAML explicitly.
+Choose a new or empty directory for each run. Pass `--output-dir` to override the destination. Add `--show-settings` to preview the resolved parameters without running a reconstruction or loading the data.
 
 ```powershell
-python run_platform.py reconstruct --config config_abtem_b_v084_200pass_timed.yaml --method adam
-python run_platform.py reconstruct --config config_abtem_b_v084_200pass_timed.yaml --method epie
-python run_platform.py reconstruct --config config_abtem_b_v084_200pass_timed.yaml --method lsqml
+python run_platform.py reconstruct --config config_abtem_b_v0.8.5_200pass_timed.yaml --method adam
+python run_platform.py reconstruct --config config_abtem_b_v0.8.5_200pass_timed.yaml --method epie
+python run_platform.py reconstruct --config config_abtem_b_v0.8.5_200pass_timed.yaml --method lsqml
 ```
 
-Adam reads its batch size from the YAML. For the two Pty-Chi runners the launcher defaults to 100 unless a method-specific setting or command-line override is provided. If you change the batch size, check all three effective settings. The supplied Pty-Chi runners expect synthetic ground truth in the archive.
+All three methods read the shared batch size. Command-line overrides take precedence over method-specific settings and shared YAML values. The built-in Pty-Chi runners require synthetic ground truth. The `prepare` command imports raw experimental data and requires a separate raw-data configuration.
 
 ### 4. Inspect the results
 
-Adam uses the directory specified by `output.reconstruction_dir`. The two baseline directories append `_epie` and `_lsqml` respectively.
+Each run writes `run_info.json`. A launch from YAML also saves `config_snapshot.yaml`. Use runs marked `complete` for evaluation. Adam uses the directory specified by `output.reconstruction_dir`. The two baseline directories append `_epie` and `_lsqml` respectively.
 
 | Method | Object and probe | Run records |
 | --- | --- | --- |
 | Adam | `final/object_complex.npy`, `final/probe.npy` | `history.csv`, `final/summary.json`, `timing_summary.json` |
 | ePIE and LSQML | `object_final.npy`, `probe_final.npy` | `settings.json`, `run_summary.json` |
 
-For a visual check, open `final/final_reconstruction_summary.png` in the Adam output. For reproducible comparisons, record the commit from `git rev-parse HEAD`, the input file, YAML, overrides, environment and hardware alongside each run. Adam reports both core and wall time. The Pty-Chi runners record elapsed time around `task.run()`. Identify the timing field used in any comparison.
+For a visual check, open `final/final_reconstruction_summary.png` in the Adam output. The logged training loss precedes the update. The final object includes the update. Adam records core and loop wall time. Pty-Chi records elapsed time around `task.run()`. See [timing scopes](docs/benchmark.md#timing).
+
+### 5. Evaluate the saved objects
+
+After the three Dataset B commands above, run the following command from the repository root.
+
+```powershell
+python evaluation/evaluate.py --dataset B --adam outputs/DatasetB_PC_2mode_v0.8.5_200pass_Timed --epie outputs/DatasetB_PC_2mode_v0.8.5_200pass_Timed_epie --lsqml outputs/DatasetB_PC_2mode_v0.8.5_200pass_Timed_lsqml --output outputs/metrics_B
+```
+
+Supply only the methods you have run. Dataset D requires the original evaluation mask. Read [evaluation instructions](evaluation/README.md) before using historical outputs.
 
 ## Code guide
 
 | File | Purpose |
 | --- | --- |
+| [v8_common.py](v8_common.py) | Check inputs, protect outputs and record run metadata |
 | [experimental_data.py](experimental_data.py) | Prepare and load data |
 | [forward_model.py](forward_model.py) | Calculate diffraction intensities |
 | [reconstruction.py](reconstruction.py) | Initialise and optimise object and probe parameters |

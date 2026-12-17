@@ -1,4 +1,4 @@
-"""Stability-oriented projections for Ptychography Platform V0.8.2.1.
+"""Stability-oriented projections for V8.
 
 This version keeps the V8 fixed-position reconstruction strategy and adds a
 PtyRAD-style object-amplitude threshold constraint (``obja_thresh``).
@@ -239,6 +239,8 @@ def apply_v8_projections(
     object_shape: tuple[int, int],
     probe_shape: tuple[int, int],
 ) -> dict[str, float]:
+    if constraints_cfg.get("probe_mask_k", {}).get("enabled", False):
+        raise ValueError("probe_mask_k is not implemented in V8.")
     metrics: dict[str, float] = {}
 
     # ---------------------------------------------------------------------

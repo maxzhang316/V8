@@ -1,4 +1,4 @@
-"""Experimental-data preparation for Ptychography Platform V0.8.2.1.
+"""Experimental-data preparation for V8.
 
 Supported input formats
 -----------------------
@@ -31,6 +31,7 @@ This keeps the reconstruction and forward-model interfaces unchanged.
 from __future__ import annotations
 
 import json
+from v8_common import VERSION, load_input, require_fresh
 import math
 from pathlib import Path
 from typing import Any
@@ -1412,6 +1413,16 @@ def prepare_experimental_data(
         "project"
     ]
 
+    if not any(cfg.get(k) for k in ("source_path", "raw_path", "raw_mat_path")):
+        raise ValueError("prepare needs a raw source and scan settings. Use reconstruct for prepared study NPZs.")
+    prepared_path = Path(cfg["prepared_npz_path"])
+    out_dir = Path(cfg["inspection_output_dir"])
+    if prepared_path.suffix.lower() != ".npz":
+        raise ValueError("prepared_npz_path must end in .npz")
+    if prepared_path.exists() or prepared_path.resolve() == out_dir.resolve():
+        raise FileExistsError(f"Choose an unused NPZ path: {prepared_path}")
+    require_fresh(out_dir)
+
     raw_path = _resolve_source_path(
         cfg
     )
@@ -1672,7 +1683,7 @@ def prepare_experimental_data(
     )
 
     metadata = {
-        "version": "0.8.2.1",
+        "version": VERSION,
         "source_path": str(
             raw_path
         ),
@@ -1755,12 +1766,6 @@ def prepare_experimental_data(
         ).tolist(),
     }
 
-    prepared_path = Path(
-        cfg[
-            "prepared_npz_path"
-        ]
-    )
-
     prepared_path.parent.mkdir(
         parents=True,
         exist_ok=True,
@@ -1779,22 +1784,10 @@ def prepare_experimental_data(
         else np.savez
     )
 
-    save_fn(
-        prepared_path,
-        measured_intensity=measurement,
-        scan_positions=positions,
-        crop_positions=crop_positions,
-        probe_pos_shifts=initial_shifts,
-        metadata_json=json.dumps(
-            metadata
-        ),
-    )
-
-    out_dir = Path(
-        cfg[
-            "inspection_output_dir"
-        ]
-    )
+    with prepared_path.open("xb") as stream:
+        save_fn(stream, measured_intensity=measurement, scan_positions=positions,
+                crop_positions=crop_positions, probe_pos_shifts=initial_shifts,
+                metadata_json=json.dumps(metadata, allow_nan=False))
 
     images = _save_diagnostics(
         raw_mean,
@@ -1823,7 +1816,7 @@ def prepare_experimental_data(
     )
 
     lines = [
-        "Ptychography Platform V0.8.2.1 - dataset report",
+        f"Ptychography Platform {VERSION} - dataset report",
         "="
         * 76,
         f"source: {raw_path}",
@@ -1914,56 +1907,6 @@ def prepare_experimental_data(
 # ============================================================================
 
 
-def load_prepared_dataset(
-    path: str | Path,
-):
-    with np.load(
-        Path(
-            path
-        )
-    ) as data:
-        measurement = np.asarray(
-            data[
-                "measured_intensity"
-            ],
-            dtype=np.float32,
-        )
-
-        positions = np.asarray(
-            data[
-                "scan_positions"
-            ],
-            dtype=np.float32,
-        )
-
-        crop_positions = np.asarray(
-            data[
-                "crop_positions"
-            ],
-            dtype=np.int64,
-        )
-
-        initial_shifts = np.asarray(
-            data[
-                "probe_pos_shifts"
-            ],
-            dtype=np.float32,
-        )
-
-        metadata_raw = data[
-            "metadata_json"
-        ].item()
-
-    metadata = json.loads(
-        str(
-            metadata_raw
-        )
-    )
-
-    return (
-        measurement,
-        positions,
-        crop_positions,
-        initial_shifts,
-        metadata,
-    )
+def load_prepared_dataset(path: str | Path, *, expected=None):
+    """Preserve the existing five-value Adam interface."""
+    return load_input(path, expected=expected)[:5]

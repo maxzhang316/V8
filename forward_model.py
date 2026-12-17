@@ -2,7 +2,7 @@
 
 Physics / numerical convention
 ------------------------------
-This keeps the verified V0.7 convention unchanged:
+The propagation convention is unchanged:
 
     object patch
     × Fourier-shifted mixed-state probe

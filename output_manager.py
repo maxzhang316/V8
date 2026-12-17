@@ -1,4 +1,4 @@
-"""Output manager for Ptychography Platform V0.8.2."""
+"""Output manager for V8."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
+from v8_common import VERSION, require_fresh
+
 
 def mode_powers(probe: torch.Tensor) -> np.ndarray:
     return (
@@ -30,9 +32,14 @@ def mode_fractions(probe: torch.Tensor) -> np.ndarray:
 
 
 class OutputManager:
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], *, record=None) -> None:
         self.config = config
         self.root = Path(config["output"]["reconstruction_dir"])
+        self.selection_enabled = bool(config.get("selection", {}).get("enabled", True))
+        if record is None:
+            require_fresh(self.root)
+        elif record.root != self.root or not record.path.is_file():
+            raise ValueError("Output path differs from the reserved run directory.")
         self.object_dir = self.root / "object"
         self.probe_dir = self.root / "probe"
         self.loss_dir = self.root / "loss"
@@ -54,7 +61,7 @@ class OutputManager:
 
         self.history_path = self.root / "history.csv"
         if self.history_path.exists():
-            self.history_path.unlink()
+            raise FileExistsError(self.history_path)
         self._history_fieldnames: list[str] | None = None
 
     def append_history(self, row: dict[str, Any]) -> None:
@@ -112,21 +119,18 @@ class OutputManager:
             axes[1, i].set_title(f"Mode {i} reciprocal")
             axes[1, i].set_axis_off()
             fig.colorbar(im, ax=axes[1, i], fraction=0.046, pad=0.04)
-        fig.suptitle(f"V0.8.2 probe modes - iter {iteration:04d}")
+        fig.suptitle(f"{VERSION} probe modes - iter {iteration:04d}")
         fig.tight_layout()
         fig.savefig(self.probe_dir / f"probe_modes_iter{iteration:04d}.png", dpi=180)
         plt.close(fig)
 
         fig, axes = plt.subplots(1, 3, figsize=(18, 5))
         iters = [row["iteration"] for row in history]
-        axes[0].plot(iters, [row["data_loss"] for row in history], label="data loss")
-        axes[0].plot(
-            iters,
-            [row["selection_score"] for row in history],
-            label="quality score",
-        )
-        axes[0].set_xlabel("Iteration")
-        axes[0].set_title("Data loss vs quality score")
+        axes[0].plot(iters, [row["data_loss"] for row in history], label="data loss", marker="o" if len(iters) == 1 else None)
+        if self.selection_enabled:
+            axes[0].plot(iters, [row["selection_score"] for row in history], label="selection score")
+        axes[0].set_xlabel("Full pass")
+        axes[0].set_title("Training loss before update")
         axes[0].grid(True, alpha=0.3)
         axes[0].legend()
 
@@ -176,7 +180,10 @@ class OutputManager:
         iteration: int,
         measured: torch.Tensor,
         predicted: torch.Tensor,
+        scan_indices: torch.Tensor,
     ) -> None:
+        if self.config["output"].get("forward_summary_scans", 3) == 0:
+            return
         measured_np = measured.detach().cpu().numpy()
         predicted_np = predicted.detach().cpu().numpy()
         count = min(
@@ -185,6 +192,11 @@ class OutputManager:
         )
         selected = np.linspace(0, measured_np.shape[0] - 1, count, dtype=int)
         fig, axes = plt.subplots(count, 3, figsize=(13, 4 * count), squeeze=False)
+        ids = scan_indices.detach().cpu().numpy()[selected].astype(int).tolist()
+        (self.forward_dir / f"forward_iter{iteration:04d}.json").write_text(json.dumps({
+            "platform_version": VERSION, "pass": iteration, "state": "pre_update",
+            "scope": "last_minibatch_sample", "scan_indices_zero_based": ids,
+        }, indent=2), encoding="utf-8")
         for row, idx in enumerate(selected):
             residual = np.abs(measured_np[idx] - predicted_np[idx])
             for col, (image, title) in enumerate(
@@ -196,10 +208,10 @@ class OutputManager:
             ):
                 ax = axes[row, col]
                 im = ax.imshow(np.log1p(np.clip(image, 0, None)))
-                ax.set_title(title)
+                ax.set_title(f"{title} · scan {ids[row]}")
                 ax.set_axis_off()
                 fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-        fig.suptitle(f"Forward comparison - iter {iteration:04d}")
+        fig.suptitle(f"Pass {iteration} · before update · sample from the last batch")
         fig.tight_layout()
         fig.savefig(self.forward_dir / f"forward_iter{iteration:04d}.png", dpi=180)
         plt.close(fig)
@@ -215,6 +227,7 @@ class OutputManager:
         torch.save(
             {
                 "iteration": iteration,
+                "platform_version": VERSION,
                 "state_dict": state.state_dict(),
                 "crop_positions": crop_positions.detach().cpu(),
                 "optimizer_state_dict": optimizer.state_dict(),
@@ -272,15 +285,16 @@ class OutputManager:
 
             losses = h5.create_group("avg_losses")
             losses.create_dataset("data_loss", data=np.float32(loss))
-            # Compatibility metric: normalized intensity RMSE (same form as
-            # the earlier dp_pow=1 loss_single, although it is no longer the
-            # primary V0.8.2 optimization objective).
-            losses.create_dataset("loss_single", data=np.float32(intensity_loss))
+            # Keep the legacy key and the original batch-weighted normalized intensity MSE.
+            value = losses.create_dataset("loss_single", data=np.float32(intensity_loss))
+            value.attrs["metric"] = "scan_weighted_mean_of_batch_normalized_intensity_mse"
+            losses.attrs["loss_state"] = "pre_update"
+            h5.attrs["object_state"] = "post_update"
             losses.create_dataset(
                 "selection_score", data=np.float32(selection_score_value)
             )
             h5.create_dataset("niter", data=np.int64(iteration))
-            h5.create_dataset("platform_version", data=np.bytes_("0.8.1"))
+            h5.create_dataset("platform_version", data=np.bytes_(VERSION))
 
     def _snapshot_to_numpy(self, snapshot: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
         return {
@@ -314,11 +328,12 @@ class OutputManager:
         ).detach().cpu().numpy()
         fractions = mode_fractions(probe)
 
+        caption = "Selected" if self.selection_enabled else "Final"
         fig, axes = plt.subplots(2, 3, figsize=(17, 10))
         for ax, image, title in [
-            (axes[0, 0], amp, "Selected object amplitude"),
-            (axes[0, 1], phase, "Selected object phase"),
-            (axes[0, 2], np.abs(probe_np[0]), "Selected probe mode 0"),
+            (axes[0, 0], amp, f"{caption} object amplitude"),
+            (axes[0, 1], phase, f"{caption} object phase"),
+            (axes[0, 2], np.abs(probe_np[0]), f"{caption} probe amplitude · component 0"),
         ]:
             im = ax.imshow(image)
             ax.set_title(title)
@@ -326,40 +341,34 @@ class OutputManager:
             fig.colorbar(im, ax=ax)
 
         iters = [r["iteration"] for r in history]
-        axes[1, 0].plot(iters, [r["data_loss"] for r in history], label="data loss")
-        axes[1, 0].plot(
-            iters,
-            [r["selection_score"] for r in history],
-            label="quality score",
-        )
-        axes[1, 0].axvline(selected_iteration, linestyle="--", label="selected")
-        axes[1, 0].set_title("Optimization trajectory")
-        axes[1, 0].set_xlabel("Iteration")
+        axes[1, 0].plot(iters, [r["data_loss"] for r in history], label="data loss", marker="o" if len(iters) == 1 else None)
+        if self.selection_enabled:
+            axes[1, 0].plot(iters, [r["selection_score"] for r in history], label="selection score")
+            axes[1, 0].axvline(selected_iteration, linestyle="--", label="selected")
+        axes[1, 0].set_title("Training loss before update")
+        axes[1, 0].set_xlabel("Full pass")
         axes[1, 0].grid(True, alpha=0.3)
         axes[1, 0].legend()
 
-        bars = axes[1, 1].bar(np.arange(len(fractions)), fractions)
-        axes[1, 1].set_title("Probe mode fractions")
-        axes[1, 1].set_xticks(np.arange(len(fractions)))
-        for bar, fraction in zip(bars, fractions):
-            axes[1, 1].text(
-                bar.get_x() + bar.get_width() / 2,
-                bar.get_height(),
-                f"{fraction*100:.1f}%",
-                ha="center",
-                va="bottom",
-                fontsize=8,
-            )
+        if len(fractions) > 1:
+            bars = axes[1, 1].bar(np.arange(len(fractions)), fractions)
+            axes[1, 1].set_title("Stored probe component power fractions")
+            axes[1, 1].set_ylim(0, 1.12)
+            axes[1, 1].set_xticks(np.arange(len(fractions)))
+            for bar, fraction in zip(bars, fractions):
+                axes[1, 1].text(bar.get_x() + bar.get_width()/2, bar.get_height(),
+                                f"{fraction*100:.1f}%", ha="center", va="bottom", fontsize=8)
+        else:
+            axes[1, 1].remove()
+            grid = axes[1, 0].get_gridspec()
+            axes[1, 0].set_subplotspec(grid[1, :2])
 
         axes[1, 2].scatter(continuous[:, 1], continuous[:, 0], s=3)
         axes[1, 2].invert_yaxis()
         axes[1, 2].set_aspect("equal", adjustable="box")
-        axes[1, 2].set_title("Selected scan positions")
+        axes[1, 2].set_title(f"{caption} scan positions")
 
-        fig.suptitle(
-            f"Ptychography Platform V0.8.2 — selected iter {selected_iteration} "
-            f"(last iter {last_iteration})"
-        )
+        fig.suptitle(f"V8 {VERSION} · {caption} object after pass {selected_iteration} of {last_iteration}")
         fig.tight_layout()
         fig.savefig(self.final_dir / "final_reconstruction_summary.png", dpi=190)
         plt.close(fig)
@@ -384,7 +393,12 @@ class OutputManager:
         selected_row = history[selected_iteration - 1]
         last_row = history[-1]
         summary = {
-            "platform_version": "0.8.1",
+            "platform_version": VERSION,
+            "loss_state": "pre_update",
+            "object_state": "post_update",
+            "intensity_loss_metric": "scan_weighted_mean_of_batch_normalized_intensity_mse",
+            "selection_enabled": self.selection_enabled,
+            "mode_fraction_definition": "power of stored components divided by total probe power",
             "iterations_run": int(last_iteration),
             "selected_iteration": int(selected_iteration),
             "selected_data_loss": float(selected_row["data_loss"]),
@@ -401,5 +415,5 @@ class OutputManager:
             "scan_step_object_pixels": metadata["scan_step_object_pixels"],
         }
         (self.final_dir / "summary.json").write_text(
-            json.dumps(summary, indent=2), encoding="utf-8"
+            json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8"
         )

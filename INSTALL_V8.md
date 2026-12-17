@@ -1,76 +1,56 @@
-# V8 dependencies — proposed unified environment
+# Installing V8 v0.8.5
 
-The uploaded snapshots show:
+## CPU quick start
+
+The [README](README.md#quick-start) includes the complete Windows and Linux commands. The small demo uses Python 3.12 and a CPU build of PyTorch 2.8.0. It needs neither Git LFS data nor Pty-Chi. From the repository root in that environment, run the following checks.
+
+```powershell
+python run_platform.py --version
+python run_platform.py demo
+python -m unittest discover -s tests -v
+```
+
+The demo prints five finite-value checks and exits with an error if any one fails. The tests build their own tiny inputs in temporary directories. They check parameter resolution, input checks, output protection and object evaluation. These are software checks.
+
+## GPU study environments
+
+The four study YAMLs request CUDA. Keep the working reconstruction environments if already available. The existing installation records describe the following two snapshots.
 
 | Package | Adam snapshot | Pty-Chi snapshot |
-|---|---|---|
-| torch | 2.13.0+cu130 | 2.14.0+cu132 |
+| --- | --- | --- |
+| PyTorch | 2.13.0+cu130 | 2.14.0+cu132 |
 | torchvision | 0.28.0+cu130 | 0.29.0+cu132 |
-| ptychi | not installed | 2.1.0 |
-| numpy | 2.4.6 | 2.4.6 (exported as a non-portable file:// URL) |
+| Pty-Chi | absent | 2.1.0 |
+| NumPy | 2.4.6 | 2.4.6 |
 
-Do not concatenate the old lock files: PyTorch/CUDA builds conflict, and
-`file:///D:/...` entries in the Pty-Chi freeze file cannot be reused by
-other people. The provided requirements.txt is a *candidate for a new*
-combined environment, **not a verified lock file**. It chooses the observed
-Pty-Chi-side torch/torchvision public version numbers because Pty-Chi was
-installed there. V8 Adam must be regression-tested on this choice.
+These are historical package records. A specific experiment's environment should come from its own run record. The [combined requirements](requirements.txt) pin the cu132 builds. Treat this as an optional candidate for a separate environment. Wheel availability depends on the target system. The CPU installation is independent of this file.
 
-## New environment — Windows PowerShell
+The launch environment needs PyYAML and NumPy. Adam also needs PyTorch, SciPy, h5py and Matplotlib. Both Pty-Chi runners need a Python environment with Pty-Chi, PyTorch, NumPy and Matplotlib. A notebook also needs a Jupyter kernel. Precomputed inputs can be used without abTEM.
 
-Run in your V8 project directory. Copy `environment.yml`, `requirements.txt`
-and optionally `requirements-extra.txt` to the V8 root.
+Check the activated Adam environment before starting a study run.
 
 ```powershell
-conda env create -f .\environment.yml
-conda activate v8-unified
-python --version
-python -m pip --version
-```
-
-Before installing `requirements.txt`, install a CUDA-enabled matching pair
-of **torch 2.14.0 / torchvision 0.29.0** for your OS, driver, Python version,
-and GPU using a verified wheel source (e.g., the appropriate PyTorch release
-instructions). Your existing Pty-Chi snapshot used `+cu132`, but do not
-assume a particular CUDA wheel index exists without checking. If the
-matching builds are unavailable, do not silently substitute different
-public versions; update and re-test the pins instead.
-
-Once `python -c "import torch; print(torch.__version__); print(torch.cuda.is_available())"`
-reports the intended torch version and `True`, run:
-
-```powershell
-python -m pip install -r .\requirements.txt
 python -m pip check
-python -c "import torch, ptychi, yaml, h5py; print('torch:', torch.__version__, 'CUDA:', torch.cuda.is_available()); print('ptychi import OK')"
+python -c "import torch, reconstruction; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))"
 ```
 
-If you need abTEM generation and a Jupyter user guide:
+For a shared environment, run the following import check.
 
 ```powershell
-python -m pip install -r .\requirements-extra.txt
+python -c "from ptychi.api.task import PtychographyTask"
 ```
 
-`requirements-extra.txt` contains new dependencies not documented in the
-uploaded snapshots; verify them in the new environment and pin them after
-successful tests. `torchaudio` was installed in the Adam snapshot but is not
-included in core requirements because it is not needed for the described
-ptychographic reconstruction; add it only if an actual source import needs
-it, and choose a version compatible with the selected torch build.
+For separate environments, set the path to the actual Pty-Chi interpreter for this PowerShell session. Replace the example path with the path to the working interpreter.
 
-## Validation before replacing existing environments
+```powershell
+$env:PTYCHI_PYTHON = 'C:\path\to\ptychi\python.exe'
+& $env:PTYCHI_PYTHON -m pip check
+& $env:PTYCHI_PYTHON -c "import torch; from ptychi.api.task import PtychographyTask; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))"
+python run_platform.py reconstruct --method epie --config config_abtem_b_v0.8.5_200pass_timed.yaml --show-settings
+```
 
-1. Keep your two known-working environments. A single source-code folder
-   does not require a single Python environment.
-2. Confirm all three algorithms import and CUDA is available.
-3. Run the same Dataset A/D input and config through Adam, ePIE and LSQML.
-4. Compare outputs and computation timings with your previously validated
-   baselines; do not compare unequal batch sizes as evidence of speedup.
-5. Only after the merged environment passes, export a new lock from it:
-   `python -m pip freeze > requirements-unified-lock.txt`
-   Inspect this file for `file:///...` or machine-local paths before sharing.
+The interpreter selection order is the explicit `--ptychi-python` option, `integrations.ptychi.python` in the YAML, the `PTYCHI_PYTHON` environment variable and finally the current Python interpreter. Keep the venv path intact.
 
-If a unified environment fails, continue to keep the *code* in one V8
-folder but launch Pty-Chi runners with their existing separate Python
-interpreter. `conda` itself does **not** belong in requirements.txt; it is an
-environment manager, not a pip dependency.
+## Study data
+
+Fetch the selected NPZ with Git LFS as shown in the [README](README.md#1-retrieve-the-data). The program stops early if it finds an LFS pointer, an incompatible input or a nonempty result directory. See the [protocol](docs/benchmark.md) for filenames, hashes, configuration precedence and timing definitions.

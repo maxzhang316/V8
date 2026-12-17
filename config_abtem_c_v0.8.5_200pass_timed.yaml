@@ -1,9 +1,9 @@
 project:
-  name: MoS2_ABTEM_DatasetB_PC_2mode_V084_200pass_Timed
+  name: MoS2_ABTEM_DatasetC_PC_Noise_2mode_v0.8.5_200pass_Timed
   device: cuda
   seed: 0
 data:
-  prepared_npz_path: data/abtem_dataset_b_pc_v8.npz
+  prepared_npz_path: data/abtem_dataset_c_pc_noise_v8.npz
 forward:
   detector_shape:
   - 124
@@ -132,7 +132,7 @@ selection:
   position_drift_weight: 0.0
   restore_best_at_end: false
 output:
-  reconstruction_dir: outputs/DatasetB_PC_2mode_V084_200pass_Timed
+  reconstruction_dir: outputs/DatasetC_PC_Noise_2mode_v0.8.5_200pass_Timed
   save_every: 10
   checkpoint_every: 10
   forward_summary_scans: 3

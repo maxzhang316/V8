@@ -45,3 +45,8 @@ Thumbs.db
 
 # Keep the outputs directory in Git
 !/outputs/.gitkeep
+
+# Notebook and local editor state
+.ipynb_checkpoints/
+.vscode/
+.ruff_cache/

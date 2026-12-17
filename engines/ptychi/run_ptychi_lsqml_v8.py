@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 import json
 import math
 import time
@@ -16,6 +18,12 @@ import ptychi.api as api
 import ptychi.utils as putils
 from ptychi.api.task import PtychographyTask
 
+# These files can also be invoked with a separate Pty-Chi interpreter.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from v8_common import (VERSION, RunRecord, check_parameters, finite_arrays,  # noqa: E402
+                       load_input, require_fresh)
+
+
 
 def electron_wavelength_angstrom(kv: float) -> float:
     v = float(kv) * 1.0e3
@@ -25,16 +33,6 @@ def electron_wavelength_angstrom(kv: float) -> float:
     c = 299792458.0
     lam_m = h / math.sqrt(2.0 * m * e * v * (1.0 + e * v / (2.0 * m * c * c)))
     return lam_m * 1.0e10
-
-
-def load_metadata(raw):
-    if isinstance(raw, np.ndarray) and raw.shape == ():
-        raw = raw.item()
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    if isinstance(raw, str):
-        return json.loads(raw)
-    return raw
 
 
 def simulate_stem_probe(
@@ -99,7 +97,7 @@ def save_summary_figure(obj: np.ndarray, probe: np.ndarray, output_path: Path) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run Pty-Chi LSQML on V8-prepared abTEM Dataset B/C."
+        description="Run Pty-Chi LSQML on V8-prepared abTEM datasets."
     )
     parser.add_argument("--prepared", required=True)
     parser.add_argument("--output", required=True)
@@ -108,46 +106,34 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--probe-mode-init-power", type=float, default=0.02)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--probe-c10-A", type=float, default=0.0)
+    parser.add_argument("--probe-c10-A", "--probe-c10-a", dest="probe_c10_a", type=float, default=0.0)
     parser.add_argument("--gaussian-noise-std", type=float, default=0.5)
     parser.add_argument("--optimal-step-size-scaler", type=float, default=0.9)
     args = parser.parse_args()
-
+    method = "lsqml"
+    check_parameters(vars(args), method)
+    prepared_path = Path(args.prepared).resolve()
+    output_dir = Path(args.output).resolve()
+    require_fresh(output_dir)
     if not torch.cuda.is_available():
-        raise RuntimeError(
-            "CUDA is unavailable. "
-            f"torch={torch.__version__}, torch.version.cuda={torch.version.cuda}"
-        )
-
+        raise RuntimeError(f"CUDA required. torch={torch.__version__} CUDA={torch.version.cuda}")
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    launch = json.loads(os.environ.get("V8_LAUNCH_INFO", "{}"))
+    arrays = load_input(prepared_path, baseline=True, expected=launch.get("expected"))
+    measured, positions_yx, _, _, metadata, gt_object = arrays
+    parameters = dict(vars(args), positions_optimized=False, nominal_passes=args.epochs,
+                      requested_batch_size=args.batch_size, batch_limit=min(args.batch_size, len(measured)),
+                      probe_kv=metadata.get("probe_kv", 80.0),
+                      probe_conv_angle_mrad=metadata.get("probe_conv_angle_mrad", 24.9),
+                      optics_source={k: "metadata" if k in metadata else "runner_default"
+                                     for k in ("probe_kv", "probe_conv_angle_mrad")})
+    with RunRecord(output_dir, method, prepared_path, parameters, measured, metadata, "cuda:0", launch):
+        run_task(args, prepared_path, output_dir, measured, positions_yx, metadata, gt_object)
 
-    prepared_path = Path(args.prepared)
-    output_dir = Path(args.output)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
-    with np.load(prepared_path, allow_pickle=False) as data:
-        required = {"measured_intensity", "scan_positions", "ground_truth_object", "metadata_json"}
-        missing = required.difference(data.files)
-        if missing:
-            raise KeyError(f"Prepared dataset missing keys: {sorted(missing)}")
-
-        measured = np.asarray(data["measured_intensity"], dtype=np.float32)
-        positions_yx = np.asarray(data["scan_positions"], dtype=np.float32)
-        gt_object = np.asarray(data["ground_truth_object"], dtype=np.complex64)
-        metadata = load_metadata(data["metadata_json"])
-
-    if measured.ndim != 3:
-        raise ValueError(f"Expected diffraction shape (N,H,W), got {measured.shape}")
-    if positions_yx.shape != (measured.shape[0], 2):
-        raise ValueError(
-            f"Position shape mismatch: measured={measured.shape}, positions={positions_yx.shape}"
-        )
-
+def run_task(args, prepared_path, output_dir, measured, positions_yx, metadata, gt_object):
     detector_h, detector_w = measured.shape[-2:]
-    if detector_h != detector_w:
-        raise ValueError("Square detector required.")
-
     dx_A = float(metadata["dx_angstrom_per_object_pixel"])
     kv = float(metadata.get("probe_kv", 80.0))
     conv_mrad = float(metadata.get("probe_conv_angle_mrad", 24.9))
@@ -164,7 +150,7 @@ def main() -> None:
         conv_angle_mrad=conv_mrad,
         npix=detector_h,
         dx_angstrom=dx_A,
-        c10_angstrom=float(args.probe_c10_A),
+        c10_angstrom=float(args.probe_c10_a),
     )
 
     probe_guess = np.zeros(
@@ -231,7 +217,7 @@ def main() -> None:
     n_batches = math.ceil(measured.shape[0] / int(args.batch_size))
 
     print("=" * 104)
-    print("PTY-CHI LSQML — V8 DATASET B/C BENCHMARK")
+    print("PTY-CHI LSQML", VERSION, metadata.get("dataset_name") or prepared_path.stem)
     print("=" * 104)
     print("prepared                 :", prepared_path)
     print("dataset                  :", metadata.get("dataset_name", ""))
@@ -265,9 +251,9 @@ def main() -> None:
         probe_position_y_px=positions_centered_yx[:, 0],
     )
 
+    print("Starting Pty-Chi LSQML...")
     torch.cuda.synchronize()
     start = time.perf_counter()
-    print("Starting Pty-Chi LSQML...")
     task.run()
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
@@ -276,6 +262,7 @@ def main() -> None:
     probe_final = task.get_data_to_cpu("probe", as_numpy=True)
     positions_final = task.get_data_to_cpu("probe_positions", as_numpy=True)
 
+    finite_arrays(object_final=object_final, probe_final=probe_final, positions=positions_final)
     np.save(output_dir / "object_final.npy", object_final, allow_pickle=False)
     np.save(output_dir / "probe_final.npy", probe_final, allow_pickle=False)
     np.save(output_dir / "probe_positions_final.npy", positions_final, allow_pickle=False)
@@ -295,6 +282,11 @@ def main() -> None:
     mode_frac = mode_power / max(float(mode_power.sum()), 1e-20)
 
     summary = {
+        "platform_version": VERSION,
+        "timing_scope": "CUDA-synchronised task.run() only, excluding construction and external output",
+        "time_unit": "s", "seed": args.seed, "full_dataset_passes": args.epochs,
+        "positions_optimized": False, "probe_kv": kv, "probe_conv_angle_mrad": conv_mrad,
+        "probe_c10_a": args.probe_c10_a, "probe_mode_init_power": args.probe_mode_init_power,
         "method": "Pty-Chi LSQML",
         "prepared": str(prepared_path),
         "dataset_name": metadata.get("dataset_name", ""),
@@ -314,7 +306,7 @@ def main() -> None:
     }
 
     (output_dir / "run_summary.json").write_text(
-        json.dumps(summary, indent=2),
+        json.dumps(summary, indent=2, allow_nan=False),
         encoding="utf-8",
     )
 

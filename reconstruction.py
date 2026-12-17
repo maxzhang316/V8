@@ -24,7 +24,9 @@ from experimental_data import (
 from forward_model import forward_from_crop_and_shift
 from output_manager import OutputManager, mode_fractions
 
-PLATFORM_RECONSTRUCTION_VERSION = "0.8.4"
+from v8_common import VERSION, RunRecord, check_adam, require_fresh
+
+PLATFORM_RECONSTRUCTION_VERSION = VERSION
 
 # ============================================================================
 # Device / reproducibility
@@ -585,7 +587,7 @@ def normalized_mse(
     source: torch.Tensor,
     target: torch.Tensor,
 ) -> torch.Tensor:
-    """Dimensionless normalized MSE used by V0.8.4.
+    """Dimensionless normalized MSE used by V8.
 
     L = mean((source-target)^2) / mean(target)^2
     """
@@ -614,7 +616,7 @@ def normalized_rmse(
 ) -> torch.Tensor:
     """Legacy helper retained for diagnostics/backward compatibility.
 
-    V0.8.4 hybrid_data_loss does NOT use this function for the intensity term.
+    V8 hybrid_data_loss does NOT use this function for the intensity term.
     """
 
     return (
@@ -647,7 +649,7 @@ def hybrid_data_loss(
     """Hybrid amplitude/intensity data term.
 
     The amplitude branch is retained for compatibility with old YAML profiles.
-    The V0.8.4 intensity branch is normalized MSE rather than normalized RMSE.
+    The V8 intensity branch is normalized MSE rather than normalized RMSE.
     """
 
     pred_amp = torch.sqrt(
@@ -1507,9 +1509,27 @@ def restore_snapshot(
 # ============================================================================
 
 
-def run_reconstruction(
-    config: dict[str, Any],
-) -> dict[str, Any]:
+def run_reconstruction(config: dict[str, Any], *, launch=None) -> dict[str, Any]:
+    check_adam(config)
+    root = Path(config["output"]["reconstruction_dir"])
+    require_fresh(root)
+    recon = config["reconstruction"]
+    prepared = config["data"]["prepared_npz_path"]
+    expected = {"detector_shape": config["forward"]["detector_shape"],
+                "probe_kv": recon["probe_kv"], "probe_conv_angle_mrad": recon["probe_conv_angle_mrad"]}
+    arrays = load_prepared_dataset(prepared, expected=expected)
+    measured, _, _, _, meta = arrays
+    device = choose_device(config["project"].get("device", "auto"))
+    params = {"configuration": config, "batch_size": min(recon["batch_size"], len(measured)),
+              "nominal_passes": recon["iterations"], "seed": config["project"].get("seed", 0),
+              "modes": recon["n_modes"], "positions_optimized": recon.get("optimize_positions", False),
+              "optics_source": "configuration", "power_source": "incident_probe_power"
+              if "incident_probe_power" in meta else "mean_integrated_measurement"}
+    with RunRecord(root, "adam", prepared, params, measured, meta, device, launch) as record:
+        return _run_reconstruction(config, arrays, device, record)
+
+
+def _run_reconstruction(config, arrays, device, record):
     project_cfg = config[
         "project"
     ]
@@ -1563,30 +1583,7 @@ def run_reconstruction(
         seed
     )
 
-    device = choose_device(
-        project_cfg.get(
-            "device",
-            "auto",
-        )
-    )
-
-    print(
-        f"Device: {device}"
-    )
-
-    (
-        measured_np,
-        _continuous_positions_np,
-        crop_positions_np,
-        initial_shifts_np,
-        metadata,
-    ) = load_prepared_dataset(
-        config[
-            "data"
-        ][
-            "prepared_npz_path"
-        ]
-    )
+    measured_np, _, crop_positions_np, initial_shifts_np, metadata = arrays
 
     measured = (
         torch.from_numpy(
@@ -1752,7 +1749,7 @@ def run_reconstruction(
     #
     # Synthetic complex-object datasets may therefore provide the known
     # incident probe power explicitly in metadata.  If absent, preserve the
-    # historical V0.8.4 behaviour for A/B/C and real-data compatibility.
+    # historical V8 behaviour for A/B/C and real-data compatibility.
     if "incident_probe_power" in metadata:
         fixed_probe_power = float(metadata["incident_probe_power"])
 
@@ -1928,9 +1925,7 @@ def run_reconstruction(
         ),
     )
 
-    output = OutputManager(
-        config
-    )
+    output = OutputManager(config, record=record)
 
     history: list[
         dict[str, Any]
@@ -2021,16 +2016,16 @@ def run_reconstruction(
 
     if not optimize_positions:
         print(
-            "V0.8.4 fixed-position baseline: crop positions and sub-pixel "
+            "V8 fixed-position baseline: crop positions and sub-pixel "
             "shifts remain exactly at their prepared initial values."
         )
 
     print(
-        "V0.8.4 intensity loss: normalized MSE"
+        "V8 intensity loss: normalized MSE"
     )
 
     print(
-        "V0.8.4 optimizer cadence: "
+        "V8 optimizer cadence: "
         f"{n_batches} mini-batch backward passes -> "
         "1 Adam step per reconstruction iteration"
     )
@@ -2123,24 +2118,11 @@ def run_reconstruction(
             stage,
         )
 
-        quality_before = current_quality_metrics(
-            state=state,
-            crop_positions=crop_positions,
-            initial_continuous_positions=initial_continuous,
-            initial_probe_intensity=initial_probe_intensity,
-            support_mask=support_mask,
-        )
-
-        guard_scale = (
-            probe_guard_scale(
-                quality_before[
-                    "probe_anchor_nrmse"
-                ],
-                guard_cfg,
-            )
-            if stage.probe_active
-            else 0.0
-        )
+        guard_scale = 1.0 if stage.probe_active else 0.0
+        if stage.probe_active and guard_cfg.get("enabled", True):
+            with torch.no_grad():
+                anchor = probe_intensity_anchor_nrmse(state.probe, initial_probe_intensity)
+                guard_scale = probe_guard_scale(float(anchor.cpu()), guard_cfg)
 
         lr_obja = cosine_lr(
             base_lr=float(
@@ -2242,7 +2224,7 @@ def run_reconstruction(
             != previous_stage_name
         ):
             print(
-                f"\n=== V0.8.4 stage: {stage.name} "
+                f"\n=== V8 stage: {stage.name} "
                 f"(iter {iteration}) ===\n"
                 f"object={stage.object_active} "
                 f"probe={stage.probe_active} "
@@ -2254,12 +2236,8 @@ def run_reconstruction(
                 stage.name
             )
 
-        previous_continuous = (
-            crop_positions.to(
-                torch.float32
-            )
-            + state.probe_pos_shifts.detach()
-        ).clone()
+        if stage.positions_active:
+            previous_continuous = crop_positions.float() + state.probe_pos_shifts.detach()
 
         order = (
             torch.randperm(
@@ -2305,7 +2283,7 @@ def run_reconstruction(
         samples_seen = 0
 
         # --------------------------------------------------------------------
-        # V0.8.4 core change:
+        # V8 core change:
         # zero once, accumulate the complete scan-pass gradient, clip once,
         # step once.
         # --------------------------------------------------------------------
@@ -2323,10 +2301,8 @@ def run_reconstruction(
 
         if (
             stage.probe_active
-            and anchor_cfg.get(
-                "enabled",
-                False,
-            )
+            and anchor_cfg.get("enabled", False)
+            and iteration >= anchor_cfg.get("start_iter", 1)
         ):
             anchor_weight = linear_weight(
                 iteration=iteration,
@@ -2456,10 +2432,8 @@ def run_reconstruction(
 
             if (
                 stage.probe_active
-                and anchor_cfg.get(
-                    "enabled",
-                    False,
-                )
+                and anchor_cfg.get("enabled", False)
+                and iteration >= anchor_cfg.get("start_iter", 1)
             ):
                 anchor_loss = (
                     probe_intensity_anchor_nrmse(
@@ -2476,10 +2450,8 @@ def run_reconstruction(
 
             if (
                 stage.probe_active
-                and support_cfg.get(
-                    "enabled",
-                    False,
-                )
+                and support_cfg.get("enabled", False)
+                and iteration >= support_cfg.get("start_iter", 1)
             ):
                 support_loss = probe_support_leakage(
                     state.probe,
@@ -2499,10 +2471,8 @@ def run_reconstruction(
 
             if (
                 stage.positions_active
-                and pos_cfg.get(
-                    "enabled",
-                    False,
-                )
+                and pos_cfg.get("enabled", False)
+                and iteration >= pos_cfg.get("start_iter", 1)
             ):
                 current_continuous_batch = (
                     crop_batch.to(
@@ -2634,6 +2604,7 @@ def run_reconstruction(
                 count
             )
 
+            last_indices = idx.detach()
             last_measured = (
                 measured_batch.detach()
             )
@@ -2839,7 +2810,7 @@ def run_reconstruction(
             )
         ):
             raise FloatingPointError(
-                "Non-finite V0.8.4 reconstruction loss."
+                "Non-finite V8 reconstruction loss."
             )
 
         grad_values = (
@@ -2864,6 +2835,8 @@ def run_reconstruction(
             .tolist()
         )
 
+        if not all(math.isfinite(v) for v in grad_values):
+            raise FloatingPointError(f"Non-finite gradient norm at pass {iteration}")
         grad_norm_values = {
             "grad_obja": float(
                 grad_values[
@@ -2900,6 +2873,12 @@ def run_reconstruction(
             elapsed
         )
 
+        # Keep export safeguards outside the core timer and avoid copying full arrays to CPU.
+        with torch.no_grad():
+            valid = torch.stack([torch.isfinite(t).all() for t in
+                                 (state.obja, state.objp, state.probe, state.probe_pos_shifts)])
+            if not bool(valid.all()):
+                raise FloatingPointError(f"Non-finite state after pass {iteration}")
         quality = current_quality_metrics(
             state=state,
             crop_positions=crop_positions,
@@ -2930,11 +2909,15 @@ def run_reconstruction(
             .detach()
         )
 
+        amp_min, amp_max = torch.aminmax(state.obja.detach())
+        amp_min, amp_max = torch.stack([amp_min, amp_max]).cpu().tolist()
         row: dict[
             str,
             Any,
         ] = {
             "iteration": iteration,
+            "loss_state": "pre_update",
+            "object_state": "post_update",
             "stage": stage.name,
             "total_loss": mean_total,
             "data_loss": mean_data,
@@ -3070,33 +3053,25 @@ def run_reconstruction(
             "obja_min_before_thresh": float(
                 projection_metrics.get(
                     "obja_min_before_thresh",
-                    state.obja.detach()
-                    .min()
-                    .cpu(),
+                    amp_min,
                 )
             ),
             "obja_max_before_thresh": float(
                 projection_metrics.get(
                     "obja_max_before_thresh",
-                    state.obja.detach()
-                    .max()
-                    .cpu(),
+                    amp_max,
                 )
             ),
             "obja_min_after_thresh": float(
                 projection_metrics.get(
                     "obja_min_after_thresh",
-                    state.obja.detach()
-                    .min()
-                    .cpu(),
+                    amp_min,
                 )
             ),
             "obja_max_after_thresh": float(
                 projection_metrics.get(
                     "obja_max_after_thresh",
-                    state.obja.detach()
-                    .max()
-                    .cpu(),
+                    amp_max,
                 )
             ),
             "obja_min_before_positive_projection": float(
@@ -3118,14 +3093,10 @@ def run_reconstruction(
                 )
             ),
             "obja_min": float(
-                state.obja.detach()
-                .min()
-                .cpu()
+                amp_min
             ),
             "obja_max": float(
-                state.obja.detach()
-                .max()
-                .cpu()
+                amp_max
             ),
             "obja_mean": float(
                 state.obja.detach()
@@ -3286,6 +3257,7 @@ def run_reconstruction(
                     iteration,
                     last_measured,
                     last_predicted,
+                    last_indices,
                 )
 
         if (
@@ -3346,6 +3318,7 @@ def run_reconstruction(
     )
 
     timing_summary = {
+        "time_unit": "s",
         "reconstruction_version": PLATFORM_RECONSTRUCTION_VERSION,
         "device": str(
             device
@@ -3433,8 +3406,8 @@ def run_reconstruction(
         "=" * 80
     )
     print(
-        "Use 'Core reconstruction time' as the primary runtime "
-        "for the ePIE / LSQML comparison."
+        "Core time excludes post-update diagnostics and exports. "
+        "Loop wall time includes periodic exports. See timing_summary.json."
     )
     print(
         "=" * 80
@@ -3757,47 +3730,13 @@ def run_synthetic_demo(
 
     loss.backward()
 
-    print(
-        "V0.8.4 loss finite:",
-        bool(
-            torch.isfinite(
-                loss
-            )
-        ),
-    )
-
-    print(
-        "obja grad finite:",
-        bool(
-            torch.isfinite(
-                obja.grad
-            ).all()
-        ),
-    )
-
-    print(
-        "objp grad finite:",
-        bool(
-            torch.isfinite(
-                objp.grad
-            ).all()
-        ),
-    )
-
-    print(
-        "probe grad finite:",
-        bool(
-            torch.isfinite(
-                probe.grad
-            ).all()
-        ),
-    )
-
-    print(
-        "position grad finite:",
-        bool(
-            torch.isfinite(
-                shifts.grad
-            ).all()
-        ),
-    )
+    checks = {"loss": loss, "obja grad": obja.grad, "objp grad": objp.grad,
+              "probe grad": probe.grad, "position grad": shifts.grad}
+    failed = []
+    for label, tensor in checks.items():
+        valid = tensor is not None and bool(torch.isfinite(tensor).all())
+        print(f"{label} finite: {valid}")
+        if not valid:
+            failed.append(label)
+    if failed:
+        raise FloatingPointError("Demo failed for " + ", ".join(failed))
